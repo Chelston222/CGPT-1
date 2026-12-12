@@ -221,6 +221,32 @@ jobs:
             // Missing provenance remains UNKNOWN even when its due time is future.
             const orphanedDurableRows = durableRows.filter((row) => !mappedDurableBufferIds.has(row.bufferId));
             publicationBacklog += orphanedDurableRows.length;
+            // A retired batch can explain a missing link, never authorise release.
+            // Keep it outside approvalIssues and leave all gate counts intact.
+            const archiveEvidence = [];
+            if (orphanedDurableRows.length) {
+              const unknownIds = new Set(orphanedDurableRows.map(row => row.bufferId));
+              for (const issue of issues) {
+                if (issue.pull_request || issue.user?.login !== owner ||
+                    !/^\[SUPERSEDED LINKEDIN(?: WEEK)?\]/.test(issue.title)) continue;
+                const items = new Set((/^APPROVED_ITEMS:\s*([^\r\n]+)$/m.exec(issue.body || '')?.[1] || '')
+                  .split(',').map(item => item.trim()));
+                if (![...durableEntries].some(([key, row]) =>
+                  unknownIds.has(row.bufferId) && items.has(key.split(':')[0]))) continue;
+                const history = await github.paginate(github.rest.issues.listComments,
+                  { owner, repo, issue_number: issue.number, per_page: 100 });
+                const intents = parseIntentKeys(history);
+                for (const [key, receipt] of parseAcceptanceEntries(history)) {
+                  const live = durableEntries.get(key);
+                  if (!live || !unknownIds.has(live.bufferId) || !items.has(key.split(':')[0]) ||
+                      !intents.has(key) || live.bufferId !== receipt.bufferId ||
+                      !live.dueAt || live.dueAt !== receipt.dueAt ||
+                      !/^[a-zA-Z0-9_@.:-]+$/.test(key) || !/^[a-f0-9]{24}$/.test(live.bufferId)) continue;
+                  archiveEvidence.push('- Historical match only (approval and publication unresolved) | #' +
+                    issue.number + ' | ' + key + ' | ' + live.bufferId);
+                }
+              }
+            }
 
             const paginationIncomplete = scheduled.data?.posts?.pageInfo?.hasNextPage === true;
             const queueHealthy = Object.values(queue).every((row) => row.scheduled > 0 && row.scheduled <= 10);
@@ -258,6 +284,7 @@ jobs:
               ...checks.map(([label, pass]) => `- ${pass ? '✅' : '❌'} ${label}`), '',
               `- Durable acceptance ledger: **${durableLedger ? `#${durableLedger.number}` : 'unavailable'}**`,
               `- Durable acceptances without owner-approval provenance: **${orphanedDurableRows.length}**`,
+              ...archiveEvidence,
               ...(ledgerError ? [`- Durable ledger validation failed: ${ledgerError}`, '- Publication receipt totals below are incomplete evidence while the durable ledger is unavailable or unreconciled.'] : []), '',
               '### Provider configuration', ...providerLines, '',
               `- Scheduled posts vulnerable to recurring-slot movement: **${slotDrivenPosts.length}**`,
